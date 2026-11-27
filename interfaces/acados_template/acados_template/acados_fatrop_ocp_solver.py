@@ -248,14 +248,17 @@ class AcadosFatropOcpSolver:
             f = self._stage_fields(k)
             idxbu = np.ascontiguousarray(f['idxbu'], dtype=np.int32)
             idxbx = np.ascontiguousarray(f['idxbx'], dtype=np.int32)
-            ny = np.shape(f['W'])[0]
+            ls = f['cost_type'] != 'EXTERNAL'
+            ny = np.shape(f['W'])[0] if ls else 0
             if self._fn('setup_stage')(self._handle, k, f['nu'], _COST_TYPES[f['cost_type']], ny,
                                        idxbu.size, idxbu.ctypes.data_as(ip), idxbx.size, idxbx.ctypes.data_as(ip),
                                        f['ng'], f['nh']):
                 raise RuntimeError(f'AcadosFatropOcpSolver: setting up stage {k} failed.')
             data = dict(lbu=f['lbu'], ubu=f['ubu'], lbx=f['lbx'], ubx=f['ubx'], lg=f['lg'], ug=f['ug'],
-                        lh=f['lh'], uh=f['uh'], C=f['C'], D=f['D'], W=f['W'], yref=f['yref'], p=ocp.parameter_values,
+                        lh=f['lh'], uh=f['uh'], C=f['C'], D=f['D'], p=ocp.parameter_values,
                         cost_scaling=[opts.cost_scaling[k]], t=[sum(opts.time_steps[:k])], x=x_init)
+            if ls:
+                data.update(W=f['W'], yref=f['yref'])
             if f['cost_type'] == 'LINEAR_LS':
                 data.update(Vx=f['Vx'], Vu=f['Vu'])
             for field, value in data.items():
