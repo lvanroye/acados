@@ -257,6 +257,19 @@ Alternative solver backend built directly on CasADi, without generating C code.
     :exclude-members:
 ```
 
+## Native fatrop OCP solver
+[`AcadosFatropOcpSolver`](#acados_template.acados_fatrop_ocp_solver.AcadosFatropOcpSolver) solves an `AcadosOcp` with [fatrop](https://github.com/meco-group/fatrop), evaluating the acados-generated functions stage-wise.
+It needs an installed fatrop (tested with v1.2.0), which is found with CMake's `find_package(fatrop)`: pass `fatrop_dir` (the directory containing `fatropConfig.cmake`), set the environment variable `FATROP_DIR` or add the fatrop install prefix to `CMAKE_PREFIX_PATH`.
+Build fatrop and the BLASFEO it uses as static libraries with `-DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON`, so they are linked into the generated solver library and do not clash with the BLASFEO of acados; fatrop v1.2.0 needs BLASFEO 0.1.4.3. See the `AcadosFatrop` step in `.github/workflows/full_build.yml`.
+
+### `AcadosFatropOcpSolver`
+``` eval_rst
+.. automodule:: acados_template.acados_fatrop_ocp_solver
+    :members:
+    :private-members:
+    :exclude-members:
+```
+
 
 ## `acados` integrator interface
 
