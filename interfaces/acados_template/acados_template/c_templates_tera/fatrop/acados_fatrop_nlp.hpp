@@ -371,7 +371,8 @@ class AcadosFatropProblem
         const int nv = s.nv();
         if (s.neq) blasfeo_gese_wrap(nv, s.neq, 0., Geq, 0, 0);
         if (s.nineq) blasfeo_gese_wrap(nv, s.nineq, 0., Gineq, 0, 0);
-        auto el = [&](int row, int var) -> double&
+        // element reference: double& or fatrop's MatElRef, depending on the fatrop version
+        auto el = [&](int row, int var) -> decltype(auto)
         {
             const int t = s.target[row];
             return t >= 0 ? blasfeo_matel_wrap(Geq, var, t) :

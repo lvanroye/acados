@@ -28,8 +28,9 @@ def main(cost_version="LS", constraint_version="bu", hessian_approx="EXACT"):
     ocp.solver_options.nlp_solver_max_iter = 200
     for tol in ["nlp_solver_tol_stat", "nlp_solver_tol_eq", "nlp_solver_tol_ineq", "nlp_solver_tol_comp"]:
         setattr(ocp.solver_options, tol, 1e-9)
-    ocp.code_gen_options.code_export_directory = f"c_generated_code_{ocp.name}"
-    ocp.code_gen_options.json_file = f"{ocp.name}.json"
+    case = f"{cost_version}_{constraint_version}_{hessian_approx}"
+    ocp.code_gen_options.code_export_directory = f"c_generated_code_fatrop_test_{case}"
+    ocp.code_gen_options.json_file = f"acados_ocp_fatrop_test_{case}.json"
     N = ocp.solver_options.N_horizon
 
     ## solve using acados
