@@ -30,7 +30,11 @@ add_library(acados_fatrop_{{ name }} SHARED acados_fatrop_solver_{{ name }}.cpp 
 target_link_libraries(acados_fatrop_{{ name }} PRIVATE fatrop::fatrop)
 set_target_properties(acados_fatrop_{{ name }} PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    # export only the C API
+    C_VISIBILITY_PRESET hidden
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # bind statically linked fatrop / BLASFEO symbols locally, so they cannot clash with the
     # BLASFEO of acados or CasADi loaded in the same process

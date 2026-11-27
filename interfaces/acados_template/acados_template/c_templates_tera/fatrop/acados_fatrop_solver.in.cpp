@@ -120,8 +120,15 @@ static int guarded(const char* fn, F&& f)
     }
 }
 
+// only the C API is exported (the library is built with hidden visibility)
+#ifdef _WIN32
+#define ACADOS_FATROP_API __declspec(dllexport)
+#else
+#define ACADOS_FATROP_API __attribute__((visibility("default")))
+#endif
+
 extern "C" {
-void* {{ name }}_acados_fatrop_create(int N, int nx, int np, int exact_hessian)
+ACADOS_FATROP_API void* {{ name }}_acados_fatrop_create(int N, int nx, int np, int exact_hessian)
 {
     try
     {
@@ -137,12 +144,13 @@ void* {{ name }}_acados_fatrop_create(int N, int nx, int np, int exact_hessian)
     }
 }
 
-void {{ name }}_acados_fatrop_free(void* h) { delete static_cast<Solver*>(h); }
+ACADOS_FATROP_API void {{ name }}_acados_fatrop_free(void* h) { delete static_cast<Solver*>(h); }
 
 /// Structural setup of node k; bounds and data are set with _set before _build.
-int {{ name }}_acados_fatrop_setup_stage(void* h, int k, int nu, int cost_type, int ny, int nbu,
-                                         const int* idxbu, int nbx, const int* idxbx, int ng,
-                                         int nh)
+ACADOS_FATROP_API int {{ name }}_acados_fatrop_setup_stage(void* h, int k, int nu, int cost_type,
+                                                           int ny, int nbu, const int* idxbu,
+                                                           int nbx, const int* idxbx, int ng,
+                                                           int nh)
 {
     return guarded("setup_stage",
                    [&]
@@ -154,7 +162,8 @@ int {{ name }}_acados_fatrop_setup_stage(void* h, int k, int nu, int cost_type, 
 
 /// Numeric data of node k, matrices column-major. Fields: p, W, yref, Vx, Vu, C, D, lbu, ubu,
 /// lbx, ubx, lg, ug, lh, uh, x, u (initial guess), cost_scaling, t.
-int {{ name }}_acados_fatrop_set(void* h, int k, const char* field, const double* v, int n)
+ACADOS_FATROP_API int {{ name }}_acados_fatrop_set(void* h, int k, const char* field,
+                                                   const double* v, int n)
 {
     return guarded("set",
                    [&]
@@ -212,7 +221,7 @@ int {{ name }}_acados_fatrop_set(void* h, int k, const char* field, const double
 
 /// Fix the row structure (rows with lb == ub are equalities, rows without finite bound are dropped)
 /// and build the fatrop algorithm once; later solves reuse it.
-int {{ name }}_acados_fatrop_build(void* h)
+ACADOS_FATROP_API int {{ name }}_acados_fatrop_build(void* h)
 {
     return guarded("build",
                    [&]
@@ -228,7 +237,8 @@ int {{ name }}_acados_fatrop_build(void* h)
 
 /// Set a fatrop option (after _build) to value, or to str if not null, converted to the option's
 /// type; returns 2 for an unknown name, 3 for a value of the wrong type and 1 on other errors.
-int {{ name }}_acados_fatrop_option_set(void* h, const char* name, double value, const char* str)
+ACADOS_FATROP_API int {{ name }}_acados_fatrop_option_set(void* h, const char* name, double value,
+                                                          const char* str)
 {
     using fatrop::OptionTypeId;
     fatrop::OptionRegistry& opts = static_cast<Solver*>(h)->options;
@@ -260,7 +270,7 @@ int {{ name }}_acados_fatrop_option_set(void* h, const char* name, double value,
 /// Solve; returns fatrop's IpSolverReturnFlag, -1 on an exception and -2 if a row changed between
 /// equality (lb == ub), inequality and free (no finite bound) since _build. The solution becomes
 /// the next initial guess.
-int {{ name }}_acados_fatrop_solve(void* h)
+ACADOS_FATROP_API int {{ name }}_acados_fatrop_solve(void* h)
 {
     Solver* s = static_cast<Solver*>(h);
     s->status = -1;
@@ -292,7 +302,7 @@ int {{ name }}_acados_fatrop_solve(void* h)
 
 /// Fields: x, u, pi (dynamics multipliers, k < N), lam (one signed multiplier per constraint row,
 /// rows stacked as [bu; bx; g; h], > 0 if the upper bound is active).
-int {{ name }}_acados_fatrop_get(void* h, int k, const char* field, double* out)
+ACADOS_FATROP_API int {{ name }}_acados_fatrop_get(void* h, int k, const char* field, double* out)
 {
     return guarded("get",
                    [&]
@@ -318,7 +328,7 @@ int {{ name }}_acados_fatrop_get(void* h, int k, const char* field, double* out)
 }
 
 /// Stats: nlp_iter, time_tot [s], status (fatrop's return flag), cost (at the solution).
-int {{ name }}_acados_fatrop_get_stat(void* h, const char* field, double* out)
+ACADOS_FATROP_API int {{ name }}_acados_fatrop_get_stat(void* h, const char* field, double* out)
 {
     return guarded("get_stat",
                    [&]
