@@ -153,15 +153,26 @@ int {{ name }}_acados_fatrop_set(void* h, int k, const char* field, const double
                    {
                        acados_fatrop::AcadosFatropProblem& prob = *static_cast<Solver*>(h)->prob;
                        Stage& s = prob.stage(k);
+                       s.ls_valid = false;
                        const int nx = s.x.size(), rbx = s.nbu, rg = rbx + s.nbx, rh = rg + s.ng;
-                       auto put = [&](double* dst, int size)
+                       auto check = [&](int size)
                        {
                            if (n != size)
                                throw std::invalid_argument(std::string("wrong size for ") + field +
                                                            ": got " + std::to_string(n) +
                                                            ", expected " + std::to_string(size));
-                           std::copy(v, v + n, dst);
                        };
+                       double* vv = const_cast<double*>(v);  // BLASFEO pack routines take double*
+                       if (!strcmp(field, "W")) return check(s.ny * s.ny), prob.set_W(k, v);
+                       if (!strcmp(field, "yref"))
+                           return check(s.ny), blasfeo_pack_dvec(n, vv, 1, &s.y_ref, 0);
+                       // Jt = [Vu Vx]^T
+                       if (!strcmp(field, "Vu"))
+                           return check(s.ny * s.nu),
+                                  blasfeo_pack_tran_dmat(s.ny, s.nu, vv, s.ny, &s.Jt, 0, 0);
+                       if (!strcmp(field, "Vx"))
+                           return check(s.ny * nx),
+                                  blasfeo_pack_tran_dmat(s.ny, nx, vv, s.ny, &s.Jt, s.nu, 0);
                        const struct
                        {
                            const char* name;
@@ -169,10 +180,6 @@ int {{ name }}_acados_fatrop_set(void* h, int k, const char* field, const double
                            int size;
                        } fields[] = {
                            {"p", s.p.data(), prob.np()},
-                           {"W", s.W.data(), s.ny * s.ny},
-                           {"yref", s.yref.data(), s.ny},
-                           {"Vx", s.Vx.data(), s.ny * nx},
-                           {"Vu", s.Vu.data(), s.ny * s.nu},
                            {"C", s.C.data(), s.ng * nx},
                            {"D", s.D.data(), s.ng * s.nu},
                            {"lbu", s.lb.data(), s.nbu},
@@ -189,7 +196,8 @@ int {{ name }}_acados_fatrop_set(void* h, int k, const char* field, const double
                            {"t", &s.t, 1},
                        };
                        for (const auto& f : fields)
-                           if (!strcmp(field, f.name)) return put(f.dst, f.size);
+                           if (!strcmp(field, f.name))
+                               return check(f.size), void(std::copy(v, v + n, f.dst));
                        throw std::invalid_argument(std::string("unknown field ") + field);
                    });
 }

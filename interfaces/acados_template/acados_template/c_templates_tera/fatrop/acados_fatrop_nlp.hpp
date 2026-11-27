@@ -123,15 +123,21 @@ class CasadiEval
         for (casadi_int j = 0; j < nrow * sp_[i].ncol; ++j) dst[j] = 0.;
         for_each_nz(i, [&](casadi_int r, casadi_int c, double v) { dst[r + nrow * c] = v; });
     }
-    /// M[r, c] += alpha * out_i[r, c]; with `tril` the lower-triangular output is mirrored to the
-    /// upper triangle.
-    void add_to(int i, MAT* M, double alpha, bool tril) const
+    /// Copy output i into M, as acados' d_cvt_casadi_to_dmat.
+    void to_dmat(int i, MAT* M)
+    {
+        const Pattern& pt = sp_[i];
+        if (pt.dense) return blasfeo_pack_dmat(pt.nrow, pt.ncol, out_[i].data(), pt.nrow, M, 0, 0);
+        blasfeo_dgese(pt.nrow, pt.ncol, 0., M, 0, 0);
+        for_each_nz(i, [&](casadi_int r, casadi_int c, double v) { BLASFEO_DMATEL(M, r, c) = v; });
+    }
+    /// Lower triangle of M += alpha * lower triangle of output i.
+    void add_lower_to(int i, MAT* M, double alpha) const
     {
         for_each_nz(i,
                     [&](casadi_int r, casadi_int c, double v)
                     {
-                        blasfeo_matel_wrap(M, r, c) += alpha * v;
-                        if (tril && r != c) blasfeo_matel_wrap(M, c, r) += alpha * v;
+                        if (r >= c) BLASFEO_DMATEL(M, r, c) += alpha * v;
                     });
     }
 
@@ -182,6 +188,36 @@ struct FunctionTable
     const CasadiFunctionDef* fun[3][N_SLOTS];
 };
 
+/// BLASFEO matrix / vector owning its memory, (re)allocated in setup_stage() only.
+struct DMat : blasfeo_dmat
+{
+    DMat() : blasfeo_dmat() {}
+    DMat(const DMat&) = delete;
+    ~DMat()
+    {
+        if (mem) blasfeo_free_dmat(this);
+    }
+    void alloc(int m, int n)
+    {
+        if (mem) blasfeo_free_dmat(this);
+        blasfeo_allocate_dmat(m, n, this);
+    }
+};
+struct DVec : blasfeo_dvec
+{
+    DVec() : blasfeo_dvec() {}
+    DVec(const DVec&) = delete;
+    ~DVec()
+    {
+        if (mem) blasfeo_free_dvec(this);
+    }
+    void alloc(int m)
+    {
+        if (mem) blasfeo_free_dvec(this);
+        blasfeo_allocate_dvec(m, this);
+    }
+};
+
 /// Numeric + structural data of one shooting node.
 struct Stage
 {
@@ -189,7 +225,6 @@ struct Stage
     // cost: 0.5 * cost_scaling * || y - yref ||_W^2   (LS)   or   cost_scaling * l   (EXTERNAL)
     int cost_type = 0, ny = 0;
     double cost_scaling = 1., t = 0.;
-    std::vector<double> W, yref, Vx, Vu;  // column-major
     // constraint rows, stacked as [u[idxbu]; x[idxbx]; C x + D u; h(x, u, p)]
     int nbu = 0, nbx = 0, ng = 0, nh = 0;
     std::vector<int> idxbu, idxbx;
@@ -198,9 +233,11 @@ struct Stage
     std::vector<int> target;
     int neq = 0, nineq = 0;
     std::vector<double> p, x, u;  // parameters, primal iterate (initial guess / solution)
-    // LS cost at the point ls_ux: r = y - yref, Wr = W r, Jt = dy/d[u;x]^T
-    std::vector<double> ls_ux, y, r, Wr, Jt, JtW;
-    bool ls_valid = false;
+    // LS cost (names as in acados' ocp_nlp_cost_nls): Jt = dy/d[u;x]^T ([Vu Vx]^T for LINEAR_LS),
+    // res = y - y_ref, tmp_ny = W res, tmp_nv_ny = Jt W_chol, all at the point ux
+    DMat W, W_chol, Jt, tmp_nv_ny;
+    DVec y_ref, W_chol_diag, ux, res, tmp_ny;
+    bool outer_hess_is_diag = false, ls_valid = false;
     std::vector<double> lam_h;  // scratch
 
     int nv() const { return nu + int(x.size()); }
@@ -241,19 +278,37 @@ class AcadosFatropProblem
         s.lb.assign(s.ni(), -INFINITY);
         s.ub.assign(s.ni(), INFINITY);
         s.target.resize(s.ni());
-        s.W.assign(ny * ny, 0.);
-        s.Vx.assign(ny * nx_, 0.);
-        s.Vu.assign(ny * nu, 0.);
+        s.W.alloc(ny, ny);
+        s.W_chol.alloc(ny, ny);
+        s.Jt.alloc(nv, ny);
+        s.tmp_nv_ny.alloc(nv, ny);
+        for (DVec* v : {&s.y_ref, &s.W_chol_diag, &s.res, &s.tmp_ny}) v->alloc(ny);
+        s.ux.alloc(nv);
         s.C.assign(ng * nx_, 0.);
         s.D.assign(ng * nu, 0.);
         s.p.assign(np_, 0.);
         s.x.assign(nx_, 0.);
         s.u.assign(nu, 0.);
-        for (auto* v : {&s.yref, &s.y, &s.r, &s.Wr}) v->assign(ny, 0.);
-        s.ls_ux.assign(nv, 0.);
-        s.Jt.assign(nv * ny, 0.);
-        s.JtW.assign(nv * ny, 0.);
         s.lam_h.assign(nh, 0.);
+    }
+
+    /// Set W (column-major) of node k and update its factorization, as acados' LS/NLS cost.
+    void set_W(int k, const double* W)
+    {
+        Stage& s = stage(k);
+        const int ny = s.ny;
+        blasfeo_pack_dmat(ny, ny, const_cast<double*>(W), ny, &s.W, 0, 0);
+        // detect if outer hess is diag (only for ny > 4, use BLASFEO matrices for small ny)
+        s.outer_hess_is_diag = ny > 4;
+        for (int j = 0; j < ny; ++j)
+            for (int i = 0; i < ny; ++i)
+                if (i != j && W[i + ny * j] != 0.) s.outer_hess_is_diag = false;
+        if (s.outer_hess_is_diag)
+            // store only diagonal element of W_chol
+            for (int i = 0; i < ny; ++i)
+                BLASFEO_DVECEL(&s.W_chol_diag, i) = std::sqrt(BLASFEO_DMATEL(&s.W, i, i));
+        else
+            blasfeo_dpotrf_l(ny, &s.W, 0, 0, &s.W_chol, 0, 0);
     }
 
     /// Fix the row -> (equality / inequality) assignment from the current bounds (rows with
@@ -296,8 +351,7 @@ class AcadosFatropProblem
     }
     void eval_BAbt(int k, const double* u, const double* x, MAT* BAbt)
     {
-        blasfeo_gese_wrap(stages_[k].nv(), nx_, 0., BAbt, 0, 0);
-        eval(k, DYN_FUN_JAC, {x, u, stages_[k].p.data()}).add_to(1, BAbt, 1., false);
+        eval(k, DYN_FUN_JAC, {x, u, stages_[k].p.data()}).to_dmat(1, BAbt);
     }
 
     // --------------------------------------------------------------------- cost
@@ -312,27 +366,29 @@ class AcadosFatropProblem
             return scale * l;
         }
         ls_eval(k, u, x, false);
-        return 0.5 * scale * dot(s.r.data(), s.Wr.data(), s.ny);
+        // fun = 0.5 * res^T W res
+        return 0.5 * scale * blasfeo_ddot(s.ny, &s.tmp_ny, 0, &s.res, 0);
     }
-    void eval_rq(int k, double obj_scale, const double* u, const double* x, double* rq)
+    /// Cost gradient of node k into rq[ri : ri + nv].
+    void eval_rq(int k, double obj_scale, const double* u, const double* x, VEC* rq, int ri)
     {
         Stage& s = stages_[k];
         const int nv = s.nv();
         const double scale = obj_scale * s.cost_scaling;
-        for (int i = 0; i < nv; ++i) rq[i] = 0.;
         if (s.cost_type == COST_EXTERNAL)
         {
+            blasfeo_dvecse(nv, 0., rq, ri);
             eval(k, EXT_FUN_JAC, {x, u, nullptr, s.p.data()})
                 .for_each_nz(1,
                              [&](int r, int, double v)
                              {
-                                 if (r < nv) rq[r] += scale * v;
+                                 if (r < nv) BLASFEO_DVECEL(rq, ri + r) += scale * v;
                              });
             return;
         }
         ls_eval(k, u, x, true);
-        for (int j = 0; j < s.ny; ++j)
-            for (int i = 0; i < nv; ++i) rq[i] += scale * s.Jt[i + nv * j] * s.Wr[j];
+        // grad = Jt * tmp_ny
+        blasfeo_dgemv_n(nv, s.ny, scale, &s.Jt, 0, 0, &s.tmp_ny, 0, 0., &s.ux, 0, rq, ri);
     }
 
     // --------------------------------------------------------------------- constraints
@@ -402,6 +458,8 @@ class AcadosFatropProblem
     }
 
     // --------------------------------------------------------------------- Lagrangian Hessian
+    /// Contributions are added to the lower triangle, which is mirrored to the upper one at the end
+    /// (fatrop reads the full matrix).
     void eval_RSQrqt(int k, double obj_scale, const double* u, const double* x,
                      const double* lam_dyn, const double* lam_eq, const double* lam_ineq, MAT* H)
     {
@@ -412,33 +470,22 @@ class AcadosFatropProblem
 
         // cost
         if (s.cost_type == COST_EXTERNAL)
-            eval(k, EXT_FUN_JAC_HESS, {x, u, nullptr, s.p.data()}).add_to(2, H, scale, true);
+            eval(k, EXT_FUN_JAC_HESS, {x, u, nullptr, s.p.data()}).add_lower_to(2, H, scale);
         else
         {
             ls_eval(k, u, x, true);
-            // JtW = Jt * W ; H += scale * JtW * Jt^T
-            for (int j = 0; j < s.ny; ++j)
-                for (int i = 0; i < nv; ++i)
-                {
-                    double v = 0.;
-                    for (int l = 0; l < s.ny; ++l) v += s.Jt[i + nv * l] * s.W[l + s.ny * j];
-                    s.JtW[i + nv * j] = v;
-                }
-            for (int j = 0; j < nv; ++j)
-                for (int i = 0; i < nv; ++i)
-                {
-                    double v = 0.;
-                    for (int l = 0; l < s.ny; ++l) v += s.JtW[i + nv * l] * s.Jt[j + nv * l];
-                    blasfeo_matel_wrap(H, i, j) += scale * v;
-                }
+            // RSQrq = scaling * tmp_nv_ny * tmp_nv_ny^T
+            blasfeo_dsyrk_ln(nv, s.ny, scale, &s.tmp_nv_ny, 0, 0, &s.tmp_nv_ny, 0, 0, 1., H, 0, 0,
+                             H, 0, 0);
+            // exact NLS: RSQrq += scaling * d2y/d[u;x]^2 (W res)
             if (exact_hessian_ && s.cost_type == COST_NONLINEAR_LS)
-                eval(k, Y_HESS, {x, u, nullptr, s.Wr.data(), &s.t, s.p.data()})
-                    .add_to(0, H, scale, false);
+                eval(k, Y_HESS, {x, u, nullptr, s.tmp_ny.pa, &s.t, s.p.data()})
+                    .add_lower_to(0, H, scale);
         }
-        if (!exact_hessian_) return;
+        if (!exact_hessian_) return blasfeo_dtrtr_l(nv, H, 0, 0, H, 0, 0);
 
         // dynamics: sum_i lam_dyn_i * hess(phi_i)
-        if (k < N_) eval(k, DYN_FUN_JAC_HESS, {x, u, lam_dyn, s.p.data()}).add_to(2, H, 1., true);
+        if (k < N_) eval(k, DYN_FUN_JAC_HESS, {x, u, lam_dyn, s.p.data()}).add_lower_to(2, H, 1.);
 
         // nonlinear constraints
         if (s.nh > 0)
@@ -450,8 +497,9 @@ class AcadosFatropProblem
                 s.lam_h[i] = t >= 0 ? lam_eq[t] : lam_ineq[-t - 1];
             }
             eval(k, H_FUN_JAC_HESS, {x, u, s.lam_h.data(), nullptr, s.p.data()})
-                .add_to(2, H, 1., true);
+                .add_lower_to(2, H, 1.);
         }
+        blasfeo_dtrtr_l(nv, H, 0, 0, H, 0, 0);
     }
 
  private:
@@ -467,53 +515,41 @@ class AcadosFatropProblem
         f.call(args);
         return f;
     }
-    static double dot(const double* a, const double* b, int n)
-    {
-        double v = 0.;
-        for (int i = 0; i < n; ++i) v += a[i] * b[i];
-        return v;
-    }
-    /// LS residual r = y - yref, Wr = W r and (with_jac) Jt = dy/d[u;x]^T. The value with
-    /// Jacobian is cached per point, so gradient and Hessian of an iterate share one evaluation.
+    /// LS residual res = y - y_ref and tmp_ny = W res; with_jac also Jt and tmp_nv_ny = Jt W_chol.
+    /// The evaluation with Jacobian is cached per point, so objective, gradient and Hessian of an
+    /// iterate share it.
     void ls_eval(int k, const double* u, const double* x, bool with_jac)
     {
         Stage& s = stages_[k];
-        const int nv = s.nv();
-        if (with_jac && s.ls_valid && std::equal(u, u + s.nu, s.ls_ux.begin()) &&
-            std::equal(x, x + nx_, s.ls_ux.begin() + s.nu))
+        const int nv = s.nv(), ny = s.ny;
+        if (s.ls_valid && std::equal(u, u + s.nu, s.ux.pa) &&
+            std::equal(x, x + nx_, s.ux.pa + s.nu))
             return;
         s.ls_valid = with_jac;
-        std::copy(u, u + s.nu, s.ls_ux.begin());
-        std::copy(x, x + nx_, s.ls_ux.begin() + s.nu);
+        blasfeo_pack_dvec(s.nu, const_cast<double*>(u), 1, &s.ux, 0);
+        blasfeo_pack_dvec(nx_, const_cast<double*>(x), 1, &s.ux, s.nu);
         if (s.cost_type == COST_LINEAR_LS)
-        {
-            for (int i = 0; i < s.ny; ++i)
-            {
-                double v = 0.;
-                for (int j = 0; j < nx_; ++j) v += s.Vx[i + s.ny * j] * x[j];
-                for (int j = 0; j < s.nu; ++j) v += s.Vu[i + s.ny * j] * u[j];
-                s.y[i] = v;
-                if (with_jac)
-                {
-                    for (int j = 0; j < s.nu; ++j) s.Jt[j + nv * i] = s.Vu[i + s.ny * j];
-                    for (int j = 0; j < nx_; ++j) s.Jt[s.nu + j + nv * i] = s.Vx[i + s.ny * j];
-                }
-            }
-        }
+            // res = Jt^T * ux - y_ref
+            blasfeo_dgemv_t(nv, ny, 1., &s.Jt, 0, 0, &s.ux, 0, -1., &s.y_ref, 0, &s.res, 0);
         else
         {
             CasadiEval& f =
                 eval(k, with_jac ? Y_FUN_JAC : Y_FUN, {x, u, nullptr, &s.t, s.p.data()});
-            f.dense(0, s.y.data());
-            if (with_jac) f.dense(1, s.Jt.data());
+            f.dense(0, s.res.pa);
+            if (with_jac) f.to_dmat(1, &s.Jt);
+            // res = res - y_ref
+            blasfeo_daxpy(ny, -1., &s.y_ref, 0, &s.res, 0, &s.res, 0);
         }
-        for (int i = 0; i < s.ny; ++i) s.r[i] = s.y[i] - s.yref[i];
-        for (int i = 0; i < s.ny; ++i)
-        {
-            double v = 0.;
-            for (int j = 0; j < s.ny; ++j) v += s.W[i + s.ny * j] * s.r[j];
-            s.Wr[i] = v;
-        }
+        // tmp_ny = W * res
+        blasfeo_dsymv_l(ny, 1., &s.W, 0, 0, &s.res, 0, 0., &s.y_ref, 0, &s.tmp_ny, 0);
+        if (!with_jac) return;
+        if (s.outer_hess_is_diag)
+            // tmp_nv_ny = Jt * W_chol_diag
+            blasfeo_dgemm_nd(nv, ny, 1., &s.Jt, 0, 0, &s.W_chol_diag, 0, 0., &s.Jt, 0, 0,
+                             &s.tmp_nv_ny, 0, 0);
+        else
+            // tmp_nv_ny = Jt * W_chol, where W_chol is lower triangular
+            blasfeo_dtrmm_rlnn(nv, ny, 1., &s.W_chol, 0, 0, &s.Jt, 0, 0, &s.tmp_nv_ny, 0, 0);
     }
 
     int N_, nx_, np_;
@@ -588,10 +624,10 @@ class AcadosNlp : public fatrop::Nlp<OcpType>
     {
         grad_s.block(info.number_of_g_eq_slack, 0) = 0;
         const Scalar* xp = primal_x.data();
-        Scalar* gp = grad_x.data();
         for (Index k = 0; k < info.dims.K; k++)
             prob_->eval_rq(k, objective_scale, xp + info.offsets_primal_u[k],
-                           xp + info.offsets_primal_x[k], gp + info.offsets_tangent_u[k]);
+                           xp + info.offsets_primal_x[k], &grad_x.vec(),
+                           grad_x.ai() + info.offsets_tangent_u[k]);
         return 0;
     }
     Index eval_objective(const OcpInfo& info, const Scalar objective_scale,
