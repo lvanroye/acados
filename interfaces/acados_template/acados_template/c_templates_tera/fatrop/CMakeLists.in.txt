@@ -31,3 +31,8 @@ target_link_libraries(acados_fatrop_{{ name }} PRIVATE fatrop::fatrop)
 set_target_properties(acados_fatrop_{{ name }} PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # bind statically linked fatrop / BLASFEO symbols locally, so they cannot clash with the
+    # BLASFEO of acados or CasADi loaded in the same process
+    target_link_options(acados_fatrop_{{ name }} PRIVATE -Wl,--exclude-libs,ALL)
+endif()

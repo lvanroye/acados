@@ -87,8 +87,8 @@ class AcadosFatropOcpSolver:
 
         self.N = ocp.solver_options.N_horizon
         self.exact_hessian = ocp.solver_options.hessian_approx == 'EXACT'
-        self.code_export_dir = os.path.abspath(ocp.code_gen_options.code_export_directory)
-        self.fatrop_dir = os.path.join(self.code_export_dir, 'fatrop')
+        # generated solver code, next to acados' generated functions
+        self._code_dir = os.path.join(os.path.abspath(ocp.code_gen_options.code_export_directory), 'fatrop')
 
         gen = self._codegen_ocp()
         if not build and not AcadosOcpSolver.is_code_reuse_possible(gen, False, 0.):
@@ -180,24 +180,24 @@ class AcadosFatropOcpSolver:
             gen.model.reformulate_with_discrete_dynamics(opts.time_steps[0], int(opts.sim_method_num_steps[0]),
                                                          int(opts.sim_method_num_stages[0]))
             opts.integrator_type = 'DISCRETE'
-        gen.code_gen_options.json_file = os.path.join(self.fatrop_dir, 'acados_ocp.json')
+        gen.code_gen_options.json_file = os.path.join(self._code_dir, 'acados_ocp.json')
         return gen
 
     def _generate_code(self, gen: AcadosOcp):
         gen.generate_external_functions()
-        os.makedirs(self.fatrop_dir, exist_ok=True)
+        os.makedirs(self._code_dir, exist_ok=True)
         gen.dump_to_json()
         json_path = gen.code_gen_options.json_file
         render_template('fatrop/acados_fatrop_solver.in.cpp', f'acados_fatrop_solver_{gen.name}.cpp',
-                        self.fatrop_dir, json_path)
-        render_template('fatrop/CMakeLists.in.txt', 'CMakeLists.txt', self.fatrop_dir, json_path)
-        shutil.copy(os.path.join(_TEMPLATE_DIR, 'acados_fatrop_nlp.hpp'), self.fatrop_dir)
+                        self._code_dir, json_path)
+        render_template('fatrop/CMakeLists.in.txt', 'CMakeLists.txt', self._code_dir, json_path)
+        shutil.copy(os.path.join(_TEMPLATE_DIR, 'acados_fatrop_nlp.hpp'), self._code_dir)
 
     def _build(self, fatrop_dir: Optional[str]):
         """CMake build; the number of parallel jobs follows CMAKE_BUILD_PARALLEL_LEVEL."""
-        build_dir = os.path.join(self.fatrop_dir, 'build')
+        build_dir = os.path.join(self._code_dir, 'build')
         fatrop_dir = fatrop_dir or os.environ.get('FATROP_DIR')
-        cfg = ['cmake', '-S', self.fatrop_dir, '-B', build_dir, '-DCMAKE_BUILD_TYPE=Release']
+        cfg = ['cmake', '-S', self._code_dir, '-B', build_dir, '-DCMAKE_BUILD_TYPE=Release']
         if fatrop_dir:
             cfg.append(f'-Dfatrop_DIR={fatrop_dir}')
         for cmd in (cfg, ['cmake', '--build', build_dir, '--config', 'Release']):
@@ -208,7 +208,7 @@ class AcadosFatropOcpSolver:
     # ------------------------------------------------------------------ C interface
     def _load_library(self):
         lib_name = f'{get_shared_lib_prefix()}acados_fatrop_{self.__ocp.name}{get_shared_lib_ext()}'
-        lib = get_shared_lib(os.path.join(self.fatrop_dir, lib_name))
+        lib = get_shared_lib(os.path.join(self._code_dir, lib_name))
         prefix = f'{self.__ocp.name}_acados_fatrop_'
         fn = lambda name: getattr(lib, prefix + name)
         vp, ip, dp, cp, i = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_double),
