@@ -26,6 +26,7 @@
 #define ACADOS_FATROP_NLP_HPP_
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <fatrop/fatrop.hpp>
 #include <initializer_list>
@@ -36,7 +37,6 @@
 namespace acados_fatrop
 {
 using fatrop::blasfeo_gese_wrap;
-using fatrop::blasfeo_matel_wrap;
 using fatrop::Hessian;
 using fatrop::Index;
 using fatrop::Jacobian;
@@ -229,7 +229,9 @@ struct Stage
     int nbu = 0, nbx = 0, ng = 0, nh = 0;
     std::vector<int> idxbu, idxbx;
     std::vector<double> C, D, lb, ub;  // lb/ub stacked like the rows
-    // row r -> fatrop equality column (target >= 0) or inequality column (-target-1)
+    // row r -> fatrop equality column (target >= 0), inequality column (-target-1) or, if both
+    // bounds are infinite, no column (FREE; acados masks such rows)
+    static constexpr int FREE = INT_MIN;
     std::vector<int> target;
     int neq = 0, nineq = 0;
     std::vector<double> p, x, u;  // parameters, primal iterate (initial guess / solution)
@@ -241,6 +243,12 @@ struct Stage
     std::vector<double> lam_h;  // scratch
 
     int nv() const { return nu + int(x.size()); }
+    /// Entry of row r in fatrop's equality / inequality vectors (0 if FREE).
+    double at(int r, const double* eq, const double* ineq) const
+    {
+        const int t = target[r];
+        return t >= 0 ? eq[t] : t == FREE ? 0. : ineq[-t - 1];
+    }
     int ni() const { return nbu + nbx + ng + nh; }
 };
 
@@ -311,7 +319,7 @@ class AcadosFatropProblem
             blasfeo_dpotrf_l(ny, &s.W, 0, 0, &s.W_chol, 0, 0);
     }
 
-    /// Fix the row -> (equality / inequality) assignment from the current bounds (rows with
+    /// Fix the row -> (equality / inequality / free) assignment from the current bounds (rows with
     /// lb == ub become equalities) and check that all needed generated functions exist.
     void finalize()
     {
@@ -320,7 +328,9 @@ class AcadosFatropProblem
             Stage& s = stages_[k];
             s.neq = s.nineq = 0;
             for (int r = 0; r < s.ni(); ++r)
-                s.target[r] = is_equality(s, r) ? s.neq++ : -(++s.nineq);
+                s.target[r] = is_free(s, r)     ? Stage::FREE :
+                              is_equality(s, r) ? s.neq++ :
+                                                  -(++s.nineq);
             const bool dyn = k < N_, nls = s.cost_type == COST_NONLINEAR_LS;
             const bool ext = s.cost_type == COST_EXTERNAL, con = s.nh > 0, ex = exact_hessian_;
             const bool needed[N_SLOTS] = {dyn, dyn, dyn && ex, nls, nls, nls && ex,
@@ -330,12 +340,14 @@ class AcadosFatropProblem
                     throw std::runtime_error("acados_fatrop: generated function missing");
         }
     }
-    /// Rows must keep the equality / inequality structure fixed in finalize().
+    /// Rows must keep the equality / inequality / free structure fixed in finalize().
     bool structure_unchanged() const
     {
         for (const Stage& s : stages_)
             for (int r = 0; r < s.ni(); ++r)
-                if (is_equality(s, r) != (s.target[r] >= 0)) return false;
+                if (is_equality(s, r) != (s.target[r] >= 0) ||
+                    is_free(s, r) != (s.target[r] == Stage::FREE))
+                    return false;
         return true;
     }
     void invalidate_cache()
@@ -402,7 +414,7 @@ class AcadosFatropProblem
             const int t = s.target[r];
             if (t >= 0)
                 geq[t] = v - s.lb[r];
-            else
+            else if (t != Stage::FREE)
                 gineq[-t - 1] = v;
             ++r;
         };
@@ -427,30 +439,31 @@ class AcadosFatropProblem
         const int nv = s.nv();
         if (s.neq) blasfeo_gese_wrap(nv, s.neq, 0., Geq, 0, 0);
         if (s.nineq) blasfeo_gese_wrap(nv, s.nineq, 0., Gineq, 0, 0);
-        // element reference: double& or fatrop's MatElRef, depending on the fatrop version
-        auto el = [&](int row, int var) -> decltype(auto)
+        auto set = [&](int row, int var, double v)
         {
             const int t = s.target[row];
-            return t >= 0 ? blasfeo_matel_wrap(Geq, var, t) :
-                            blasfeo_matel_wrap(Gineq, var, -t - 1);
+            if (t >= 0)
+                BLASFEO_DMATEL(Geq, var, t) = v;
+            else if (t != Stage::FREE)
+                BLASFEO_DMATEL(Gineq, var, -t - 1) = v;
         };
         int r = 0;
-        for (int i = 0; i < s.nbu; ++i, ++r) el(r, s.idxbu[i]) = 1.;
-        for (int i = 0; i < s.nbx; ++i, ++r) el(r, s.nu + s.idxbx[i]) = 1.;
+        for (int i = 0; i < s.nbu; ++i, ++r) set(r, s.idxbu[i], 1.);
+        for (int i = 0; i < s.nbx; ++i, ++r) set(r, s.nu + s.idxbx[i], 1.);
         for (int i = 0; i < s.ng; ++i, ++r)
         {
-            for (int j = 0; j < s.nu; ++j) el(r, j) = s.D[i + s.ng * j];
-            for (int j = 0; j < nx_; ++j) el(r, s.nu + j) = s.C[i + s.ng * j];
+            for (int j = 0; j < s.nu; ++j) set(r, j, s.D[i + s.ng * j]);
+            for (int j = 0; j < nx_; ++j) set(r, s.nu + j, s.C[i + s.ng * j]);
         }
         if (s.nh > 0)
             eval(k, H_FUN_JAC, {x, u, nullptr, s.p.data()})
-                .for_each_nz(1, [&](int var, int hrow, double v) { el(r + hrow, var) = v; });
+                .for_each_nz(1, [&](int var, int hrow, double v) { set(r + hrow, var, v); });
     }
     void get_bounds(int k, double* lower, double* upper) const
     {
         const Stage& s = stages_[k];
         for (int r = 0; r < s.ni(); ++r)
-            if (s.target[r] < 0)
+            if (s.target[r] < 0 && s.target[r] != Stage::FREE)
             {
                 lower[-s.target[r] - 1] = s.lb[r];
                 upper[-s.target[r] - 1] = s.ub[r];
@@ -491,11 +504,7 @@ class AcadosFatropProblem
         if (s.nh > 0)
         {
             const int r0 = s.nbu + s.nbx + s.ng;
-            for (int i = 0; i < s.nh; ++i)
-            {
-                const int t = s.target[r0 + i];
-                s.lam_h[i] = t >= 0 ? lam_eq[t] : lam_ineq[-t - 1];
-            }
+            for (int i = 0; i < s.nh; ++i) s.lam_h[i] = s.at(r0 + i, lam_eq, lam_ineq);
             eval(k, H_FUN_JAC_HESS, {x, u, s.lam_h.data(), nullptr, s.p.data()})
                 .add_lower_to(2, H, 1.);
         }
@@ -507,6 +516,10 @@ class AcadosFatropProblem
     static bool is_equality(const Stage& s, int r)
     {
         return s.lb[r] == s.ub[r] && std::isfinite(s.lb[r]);
+    }
+    static bool is_free(const Stage& s, int r)
+    {
+        return s.lb[r] == -INFINITY && s.ub[r] == INFINITY;
     }
     /// Evaluate the generated function `slot` of node k's stage type.
     CasadiEval& eval(int k, int slot, std::initializer_list<const double*> args)

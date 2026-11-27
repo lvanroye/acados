@@ -210,8 +210,8 @@ int {{ name }}_acados_fatrop_set(void* h, int k, const char* field, const double
                    });
 }
 
-/// Fix the equality / inequality structure (rows with lb == ub are equalities) and build the
-/// fatrop algorithm once; later solves reuse it.
+/// Fix the row structure (rows with lb == ub are equalities, rows without finite bound are dropped)
+/// and build the fatrop algorithm once; later solves reuse it.
 int {{ name }}_acados_fatrop_build(void* h)
 {
     return guarded("build",
@@ -243,7 +243,8 @@ int {{ name }}_acados_fatrop_option_set(void* h, const char* name, int type, dou
 }
 
 /// Solve; returns fatrop's IpSolverReturnFlag, -1 on an exception and -2 if a row changed between
-/// equality (lb == ub) and inequality since _build. The solution becomes the next initial guess.
+/// equality (lb == ub), inequality and free (no finite bound) since _build. The solution becomes
+/// the next initial guess.
 int {{ name }}_acados_fatrop_solve(void* h)
 {
     Solver* s = static_cast<Solver*>(h);
@@ -294,9 +295,8 @@ int {{ name }}_acados_fatrop_get(void* h, int k, const char* field, double* out)
                                      lam + info.offsets_g_eq_dyn[k] + st.x.size(), out);
                        else if (!strcmp(field, "lam"))
                            for (int r = 0; r < st.ni(); ++r)
-                               out[r] = st.target[r] >= 0 ?
-                                            lam[info.offsets_g_eq_path[k] + st.target[r]] :
-                                            lam[info.offsets_g_eq_slack[k] - st.target[r] - 1];
+                               out[r] = st.at(r, lam + info.offsets_g_eq_path[k],
+                                              lam + info.offsets_g_eq_slack[k]);
                        else
                            throw std::invalid_argument(std::string("unknown field ") + field);
                    });

@@ -55,7 +55,7 @@ class AcadosFatropOcpSolver:
       - dynamics: DISCRETE, ERK (uniform time steps and stages)
       - cost: LINEAR_LS, NONLINEAR_LS, EXTERNAL
       - constraints: bounds on x and u, linear (C, D), nonlinear h; rows with lb == ub become
-        equality constraints (e.g. the initial state)
+        equality constraints (e.g. the initial state), rows without finite bound are dropped
       - hessian_approx: EXACT, GAUSS_NEWTON
 
     Not supported: slacks, algebraic variables z, p_global, BGP / CONVEX_OVER_NONLINEAR,
@@ -300,8 +300,9 @@ class AcadosFatropOcpSolver:
     def constraints_set(self, stage: int, field: str, value):
         """Set a bound ('lbx', 'ubx', 'lbu', 'ubu', 'lg', 'ug', 'lh', 'uh') of a stage.
 
-        Rows with lb == ub when the solver was created are equality constraints, all others
-        inequalities. This structure is fixed: solve() raises if it changed.
+        Rows with lb == ub when the solver was created are equality constraints, rows without finite
+        bound are dropped, all others are inequalities. This structure is fixed: solve() raises if it
+        changed.
         """
         self._check_stage(stage)
         if field not in _BOUNDS:
@@ -314,7 +315,8 @@ class AcadosFatropOcpSolver:
         self._status = fatrop_return_flag_to_status(flag)
         if flag == -2:
             raise ValueError('AcadosFatropOcpSolver: the equality / inequality structure of the constraints changed. '
-                             'Rows with lb == ub at creation must stay equalities, all other rows must keep lb < ub.')
+                             'Rows with lb == ub at creation must stay equalities, rows without finite bound must stay '
+                             'unbounded, all other rows must keep lb < ub.')
         return self._status
 
     def solve_for_x0(self, x0_bar: np.ndarray, fail_on_nonzero_status: bool = True) -> np.ndarray:
