@@ -222,7 +222,7 @@ class AcadosFatropOcpSolver:
         fn('setup_stage').argtypes = [vp, i, i, i, i, i, ip, i, ip, i, i]
         fn('set').argtypes = [vp, i, cp, dp, i]
         fn('build').argtypes = [vp]
-        fn('option_set').argtypes = [vp, cp, i, ctypes.c_double]
+        fn('option_set').argtypes = [vp, cp, ctypes.c_double, cp]
         fn('solve').argtypes = [vp]
         fn('get').argtypes = [vp, i, cp, dp]
         fn('get_stat').argtypes = [vp, cp, dp]
@@ -273,14 +273,23 @@ class AcadosFatropOcpSolver:
         """
         Set an option: the acados options nlp_solver_max_iter, nlp_solver_tol_stat,
         nlp_solver_tol_eq, nlp_solver_tol_ineq, nlp_solver_tol_comp and print_level are mapped to
-        fatrop (see class docstring); any other name is passed to fatrop unchanged.
+        fatrop (see class docstring); any other name is passed to fatrop unchanged. Numbers are
+        converted to the type of the fatrop option.
         """
-        if field == 'print_level':
+        is_str = isinstance(value, str)
+        if not is_str and not isinstance(value, (bool, int, float, np.integer, np.floating)):
+            raise TypeError(f'AcadosFatropOcpSolver: option {field} must be a number, bool or string, got {value!r}.')
+        if field == 'print_level' and not is_str:
             value = 5 if value > 0 else 0
         name = _OPTIONS.get(field, field)
-        kind = 2 if isinstance(value, bool) else 0 if isinstance(value, (int, np.integer)) else 1
-        if self._fn('option_set')(self._handle, name.encode(), kind, float(value)):
-            raise ValueError(f'AcadosFatropOcpSolver: could not set option {field}.')
+        ret = self._fn('option_set')(self._handle, name.encode(), 0. if is_str else float(value),
+                                     value.encode() if is_str else None)
+        if ret == 2:
+            raise ValueError(f'AcadosFatropOcpSolver: unknown option {field}.')
+        if ret == 3:
+            raise TypeError(f'AcadosFatropOcpSolver: wrong type for option {field}: {value!r}.')
+        if ret:
+            raise ValueError(f'AcadosFatropOcpSolver: could not set option {field} to {value!r}.')
 
     def _check_stage(self, stage: int):
         if not isinstance(stage, (int, np.integer)) or not 0 <= stage <= self.N:

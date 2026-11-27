@@ -226,17 +226,32 @@ int {{ name }}_acados_fatrop_build(void* h)
                    });
 }
 
-/// Set a fatrop option; type: 0 int, 1 double, 2 bool.
-int {{ name }}_acados_fatrop_option_set(void* h, const char* name, int type, double value)
+/// Set a fatrop option (after _build) to value, or to str if not null, converted to the option's
+/// type; returns 2 for an unknown name, 3 for a value of the wrong type and 1 on other errors.
+int {{ name }}_acados_fatrop_option_set(void* h, const char* name, double value, const char* str)
 {
+    using fatrop::OptionTypeId;
+    fatrop::OptionRegistry& opts = static_cast<Solver*>(h)->options;
+    const OptionTypeId type = opts.get_option_type(name);
+    const bool valid = type == OptionTypeId::String ?
+                           str != nullptr :
+                           !str && (type == OptionTypeId::Scalar || value == std::floor(value)) &&
+                               (type != OptionTypeId::Bool || value == 0. || value == 1.);
+    if (type == OptionTypeId::Unknown || !valid)
+    {
+        printf("\nerror: {{ name }}_acados_fatrop_option_set: %s option %s\n",
+               type == OptionTypeId::Unknown ? "unknown" : "wrong type for", name);
+        return type == OptionTypeId::Unknown ? 2 : 3;
+    }
     return guarded("option_set",
                    [&]
                    {
-                       fatrop::OptionRegistry& opts = static_cast<Solver*>(h)->options;
-                       if (type == 0)
-                           opts.set_option(name, fatrop::Index(value));
-                       else if (type == 1)
+                       if (type == OptionTypeId::String)
+                           opts.set_option(name, std::string(str));
+                       else if (type == OptionTypeId::Scalar)
                            opts.set_option(name, fatrop::Scalar(value));
+                       else if (type == OptionTypeId::Index)
+                           opts.set_option(name, fatrop::Index(value));
                        else
                            opts.set_option(name, value != 0.);
                    });
