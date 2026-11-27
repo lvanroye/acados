@@ -96,6 +96,14 @@ static acados_fatrop::FunctionTable function_table()
 using acados_fatrop::Solver;
 using acados_fatrop::Stage;
 
+/// Solver of handle h, checking that _build was called.
+static Solver* built(void* h)
+{
+    Solver* s = static_cast<Solver*>(h);
+    if (!s->alg) throw std::logic_error("solver not built, call _build first");
+    return s;
+}
+
 /// Runs f, catching C++ exceptions at the C boundary; returns 0 on success.
 template <typename F>
 static int guarded(const char* fn, F&& f)
@@ -117,10 +125,10 @@ void* {{ name }}_acados_fatrop_create(int N, int nx, int np, int exact_hessian)
 {
     try
     {
-        Solver* s = new Solver();
+        std::unique_ptr<Solver> s(new Solver());
         s->prob = std::make_shared<acados_fatrop::AcadosFatropProblem>(function_table(), N, nx, np,
                                                                        exact_hessian != 0);
-        return s;
+        return s.release();
     }
     catch (const std::exception& e)
     {
@@ -242,6 +250,7 @@ int {{ name }}_acados_fatrop_solve(void* h)
     s->status = -1;
     try
     {
+        built(h);
         if (!s->prob->structure_unchanged()) return s->status = -2;
         s->prob->invalidate_cache();
         s->status = static_cast<int>(s->alg->optimize());
@@ -272,7 +281,7 @@ int {{ name }}_acados_fatrop_get(void* h, int k, const char* field, double* out)
     return guarded("get",
                    [&]
                    {
-                       Solver* s = static_cast<Solver*>(h);
+                       Solver* s = built(h);
                        const Stage& st = s->prob->stage(k);
                        const auto& info = s->data->info();
                        const double* lam = s->data->current_iterate().dual_eq().data();
@@ -299,7 +308,7 @@ int {{ name }}_acados_fatrop_get_stat(void* h, const char* field, double* out)
     return guarded("get_stat",
                    [&]
                    {
-                       Solver* s = static_cast<Solver*>(h);
+                       Solver* s = built(h);
                        if (!strcmp(field, "nlp_iter"))
                            *out = s->data->iteration_number();
                        else if (!strcmp(field, "time_tot"))
