@@ -319,7 +319,10 @@ class AcadosFatropOcpSolver:
         self._check_stage(stage)
         if field not in _BOUNDS:
             raise NotImplementedError(f'AcadosFatropOcpSolver.constraints_set: field {field} not supported.')
-        self._c_set(stage, field, _to_inf(value))
+        value = _to_inf(value)
+        if np.any(np.isnan(value)):
+            raise ValueError(f'AcadosFatropOcpSolver.constraints_set: {field} at stage {stage} contains NaN.')
+        self._c_set(stage, field, value)
 
     def solve(self) -> int:
         """Solve the OCP; returns the acados status, see the class docstring."""
@@ -333,6 +336,8 @@ class AcadosFatropOcpSolver:
 
     def solve_for_x0(self, x0_bar: np.ndarray, fail_on_nonzero_status: bool = True) -> np.ndarray:
         """Set the initial state, solve and return u0; raises on a nonzero status unless told not to."""
+        if not np.all(np.isfinite(x0_bar)):
+            raise ValueError('AcadosFatropOcpSolver.solve_for_x0: x0_bar must be finite.')
         self.constraints_set(0, 'lbx', x0_bar)
         self.constraints_set(0, 'ubx', x0_bar)
         status = self.solve()
