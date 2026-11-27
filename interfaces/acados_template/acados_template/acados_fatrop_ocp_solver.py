@@ -6,21 +6,12 @@
 # Licensed under the 2-Clause BSD License.
 #
 """
-Native fatrop backend for acados OCPs.
+Native fatrop solver for acados OCPs.
 
-Unlike `AcadosCasadiOcpSolver(ocp, solver="fatrop")`, which unrolls the whole horizon into one
-CasADi NLP, this solver reuses acados' own per-model code generation (one function set per stage
-type: initial / path / terminal) and evaluates it on every node from a C++ specialization of
-`fatrop::NlpOcpTpl` (see fatrop_templates/acados_fatrop_nlp.hpp). Generated code size is therefore
-independent of the horizon length N.
-
-Supported (first version):
-  - dynamics: DISCRETE, ERK (uniform time steps)
-  - cost: LINEAR_LS, NONLINEAR_LS, EXTERNAL (initial / path / terminal)
-  - constraints: bounds on x and u, linear (C, D), nonlinear h (BGH)
-    rows with lb == ub become fatrop equality constraints (e.g. the initial state)
-  - hessian_approx: EXACT, GAUSS_NEWTON
-Not supported (yet): slacks / soft constraints, algebraic variables z, p_global, BGP / CONL.
+Unlike `AcadosCasadiOcpSolver(ocp, solver="fatrop")`, which unrolls the horizon into one CasADi
+NLP, this solver evaluates acados' generated functions (one set per stage type: initial, path,
+terminal) on every node from C++ (c_templates_tera/fatrop/acados_fatrop_nlp.hpp). Generated code
+size does not depend on the horizon length.
 """
 
 import ctypes
@@ -30,17 +21,24 @@ import shutil
 import subprocess
 from typing import Optional
 
+import casadi as ca
 import numpy as np
 
 from .acados_ocp import AcadosOcp
 from .acados_ocp_solver import AcadosOcpSolver
-from .utils import (ACADOS_INFTY, get_shared_lib, get_shared_lib_ext, get_shared_lib_prefix,
-                    render_template)
+from .utils import (ACADOS_INFTY, fatrop_return_flag_to_status, get_shared_lib, get_shared_lib_ext,
+                    get_shared_lib_prefix, is_empty, render_template)
 
 _COST_TYPES = {'LINEAR_LS': 1, 'NONLINEAR_LS': 2, 'EXTERNAL': 3}
 _BOUNDS = ('lbu', 'ubu', 'lbx', 'ubx', 'lg', 'ug', 'lh', 'uh')
 
 _TEMPLATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'c_templates_tera', 'fatrop')
+# acados option -> fatrop option
+_OPTIONS = {'nlp_solver_max_iter': 'max_iter', 'nlp_solver_tol_stat': 'tolerance',
+            'nlp_solver_tol_eq': 'constr_viol_tol', 'nlp_solver_tol_ineq': 'constr_viol_tol',
+            'nlp_solver_tol_comp': 'compl_inf_tol', 'print_level': 'print_level'}
+_STATS = ('nlp_iter', 'time_tot', 'status', 'fatrop_status')
+
 
 def _to_inf(v: np.ndarray) -> np.ndarray:
     v = np.asarray(v, dtype=np.float64).copy()
@@ -53,11 +51,30 @@ class AcadosFatropOcpSolver:
     """
     Solve an `AcadosOcp` with fatrop, evaluating acados-generated functions stage-wise.
 
+    Supported:
+      - dynamics: DISCRETE, ERK (uniform time steps and stages)
+      - cost: LINEAR_LS, NONLINEAR_LS, EXTERNAL
+      - constraints: bounds on x and u, linear (C, D), nonlinear h; rows with lb == ub become
+        equality constraints (e.g. the initial state)
+      - hessian_approx: EXACT, GAUSS_NEWTON
+
+    Not supported: slacks, algebraic variables z, p_global, BGP / CONVEX_OVER_NONLINEAR,
+    IRK / GNSF, cost_discretization INTEGRATOR, nlp_solver_type and the QP / globalization options
+    of the acados C solver.
+
+    Options: nlp_solver_max_iter -> max_iter, nlp_solver_tol_stat -> tolerance (fatrop's overall
+    scaled NLP error), min(nlp_solver_tol_eq, nlp_solver_tol_ineq) -> constr_viol_tol,
+    nlp_solver_tol_comp -> compl_inf_tol, print_level > 0 -> fatrop's iteration output.
+
+    Status: fatrop's return flag is mapped by :py:func:`acados_template.utils.fatrop_return_flag_to_status`;
+    the raw flag is available as get_stats('fatrop_status').
+
     :param ocp: the OCP
     :param fatrop_dir: directory containing fatropConfig.cmake (default: env FATROP_DIR, else
         CMake's default search path)
-    :param fatrop_options: dict of fatrop options (e.g. {'max_iter': 100, 'tolerance': 1e-8})
-    :param build: generate and compile code; if False, the library from a previous build is loaded
+    :param fatrop_options: dict of fatrop options, applied after the acados options
+    :param build: generate and compile code; if False, the previous build is reused if it was
+        generated from the same OCP
     """
 
     def __init__(self, ocp: AcadosOcp, fatrop_dir: Optional[str] = None,
@@ -86,11 +103,12 @@ class AcadosFatropOcpSolver:
         if self._fn('build')(self._handle):
             raise RuntimeError('AcadosFatropOcpSolver: building the fatrop solver failed.')
 
-        opts = {'max_iter': int(ocp.solver_options.nlp_solver_max_iter)}
-        if fatrop_options:
-            opts.update(fatrop_options)
-        for k, v in opts.items():
-            self.options_set(k, v)
+        opts = ocp.solver_options
+        for name in ('nlp_solver_max_iter', 'nlp_solver_tol_stat', 'nlp_solver_tol_comp', 'print_level'):
+            self.options_set(name, getattr(opts, name))
+        self.options_set('nlp_solver_tol_eq', min(opts.nlp_solver_tol_eq, opts.nlp_solver_tol_ineq))
+        for name, value in (fatrop_options or {}).items():
+            self.options_set(name, value)
 
         self._status = None
 
@@ -104,8 +122,22 @@ class AcadosFatropOcpSolver:
         dims, model, opts = ocp.dims, ocp.model, ocp.solver_options
         if opts.integrator_type not in ('DISCRETE', 'ERK'):
             raise NotImplementedError(f'AcadosFatropOcpSolver: integrator_type {opts.integrator_type} not supported, use DISCRETE or ERK.')
-        if opts.integrator_type == 'ERK' and not np.allclose(opts.time_steps, opts.time_steps[0]):
-            raise NotImplementedError('AcadosFatropOcpSolver: ERK requires uniform time steps.')
+        if opts.integrator_type == 'ERK':
+            if not (np.allclose(opts.time_steps, opts.time_steps[0]) and
+                    np.all(opts.sim_method_num_steps == opts.sim_method_num_steps[0]) and
+                    np.all(opts.sim_method_num_stages == opts.sim_method_num_stages[0])):
+                raise NotImplementedError('AcadosFatropOcpSolver: ERK requires uniform time steps, '
+                                          'sim_method_num_steps and sim_method_num_stages.')
+            if not is_empty(model.t) and ca.depends_on(model.f_expl_expr, model.t):
+                raise NotImplementedError('AcadosFatropOcpSolver: ERK dynamics depending on model.t are not supported.')
+        if opts.N_horizon == 0:
+            raise NotImplementedError('AcadosFatropOcpSolver: N_horizon = 0 is not supported.')
+        if model.dyn_ext_fun_type != 'casadi':
+            raise NotImplementedError('AcadosFatropOcpSolver: only dyn_ext_fun_type casadi is supported.')
+        if opts.cost_discretization != 'EULER':
+            raise NotImplementedError('AcadosFatropOcpSolver: only cost_discretization EULER is supported.')
+        if opts.hessian_approx == 'EXACT' and not (opts.exact_hess_dyn and opts.exact_hess_cost and opts.exact_hess_constr):
+            raise NotImplementedError('AcadosFatropOcpSolver: exact_hess_dyn/cost/constr = 0 are not supported.')
         if opts.hessian_approx not in ('EXACT', 'GAUSS_NEWTON'):
             raise NotImplementedError(f'AcadosFatropOcpSolver: hessian_approx {opts.hessian_approx} not supported.')
         if dims.nz > 0:
@@ -231,11 +263,18 @@ class AcadosFatropOcpSolver:
                     self._c_set(k, field, _to_inf(value) if field in _BOUNDS else value)
 
     # ------------------------------------------------------------------ public API
-    def options_set(self, name: str, value):
-        """Set a fatrop option (fatrop's option names)."""
+    def options_set(self, field: str, value):
+        """
+        Set an option: the acados options nlp_solver_max_iter, nlp_solver_tol_stat,
+        nlp_solver_tol_eq, nlp_solver_tol_ineq, nlp_solver_tol_comp and print_level are mapped to
+        fatrop (see class docstring); any other name is passed to fatrop unchanged.
+        """
+        if field == 'print_level':
+            value = 5 if value > 0 else 0
+        name = _OPTIONS.get(field, field)
         kind = 2 if isinstance(value, bool) else 0 if isinstance(value, (int, np.integer)) else 1
         if self._fn('option_set')(self._handle, name.encode(), kind, float(value)):
-            raise ValueError(f'AcadosFatropOcpSolver: could not set fatrop option {name}.')
+            raise ValueError(f'AcadosFatropOcpSolver: could not set option {field}.')
 
     def _check_stage(self, stage: int):
         if not isinstance(stage, (int, np.integer)) or not 0 <= stage <= self.N:
@@ -267,17 +306,21 @@ class AcadosFatropOcpSolver:
         self._c_set(stage, field, _to_inf(value))
 
     def solve(self) -> int:
-        """Solve the OCP; returns fatrop's return flag (0 = success, 2 = acceptable)."""
-        self._status = int(self._fn('solve')(self._handle))
-        if self._status == -2:
+        """Solve the OCP; returns the acados status, see the class docstring."""
+        flag = int(self._fn('solve')(self._handle))
+        self._status = fatrop_return_flag_to_status(flag)
+        if flag == -2:
             raise ValueError('AcadosFatropOcpSolver: the equality / inequality structure of the constraints changed. '
                              'Rows with lb == ub at creation must stay equalities, all other rows must keep lb < ub.')
         return self._status
 
-    def solve_for_x0(self, x0_bar: np.ndarray) -> np.ndarray:
+    def solve_for_x0(self, x0_bar: np.ndarray, fail_on_nonzero_status: bool = True) -> np.ndarray:
+        """Set the initial state, solve and return u0; raises on a nonzero status unless told not to."""
         self.constraints_set(0, 'lbx', x0_bar)
         self.constraints_set(0, 'ubx', x0_bar)
-        self.solve()
+        status = self.solve()
+        if status != 0 and fail_on_nonzero_status:
+            raise RuntimeError(f'AcadosFatropOcpSolver.solve_for_x0: solve returned status {status}.')
         return self.get(0, 'u')
 
     @property
@@ -298,9 +341,11 @@ class AcadosFatropOcpSolver:
         return out
 
     def get_stats(self, field: str):
-        """Fields: nlp_iter, time_tot, status."""
-        if field not in ('nlp_iter', 'time_tot', 'status'):
-            raise NotImplementedError(f'AcadosFatropOcpSolver.get_stats: field {field} not supported.')
+        """Fields: nlp_iter, time_tot [s], status (acados), fatrop_status (fatrop's return flag)."""
+        if field not in _STATS:
+            raise NotImplementedError(f'AcadosFatropOcpSolver.get_stats: field {field} not supported, use one of {_STATS}.')
+        if field == 'status':
+            return self._status
         out = ctypes.c_double()
-        self._fn('get_stat')(self._handle, field.encode(), ctypes.byref(out))
-        return int(out.value) if field != 'time_tot' else out.value
+        self._fn('get_stat')(self._handle, ('status' if field == 'fatrop_status' else field).encode(), ctypes.byref(out))
+        return out.value if field == 'time_tot' else int(out.value)
