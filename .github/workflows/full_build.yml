@@ -185,6 +185,29 @@ jobs:
         cd ..
         python test_casados.py
 
+    - name: AcadosFatrop
+      working-directory: ${{ github.workspace }}/examples/acados_python/pendulum_on_cart/ocp
+      shell: bash
+      run: |
+        source ${{ github.workspace }}/acadosenv/bin/activate
+        # static fatrop and BLASFEO, linked into the generated solver library
+        PREFIX=${{ runner.temp }}/fatrop-install
+        git clone --depth 1 --branch 0.1.4.3 https://github.com/giaf/blasfeo.git ${{ runner.temp }}/blasfeo
+        cmake -S ${{ runner.temp }}/blasfeo -B ${{ runner.temp }}/blasfeo/build -DCMAKE_BUILD_TYPE=Release \
+          -DTARGET=X64_AUTOMATIC -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+          -DBLASFEO_EXAMPLES=OFF -DCMAKE_INSTALL_PREFIX=$PREFIX
+        cmake --build ${{ runner.temp }}/blasfeo/build -j2
+        cmake --install ${{ runner.temp }}/blasfeo/build
+        git clone --depth 1 --branch v1.2.0 https://github.com/meco-group/fatrop.git ${{ runner.temp }}/fatrop
+        cmake -S ${{ runner.temp }}/fatrop -B ${{ runner.temp }}/fatrop/build -DCMAKE_BUILD_TYPE=Release \
+          -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBUILD_TESTS=OFF \
+          -DBUILD_EXAMPLES=OFF -DBUILD_WITH_C_INTERFACE=OFF -DCMAKE_PREFIX_PATH=$PREFIX \
+          -DCMAKE_INSTALL_PREFIX=$PREFIX
+        cmake --build ${{ runner.temp }}/fatrop/build -j2
+        cmake --install ${{ runner.temp }}/fatrop/build
+        export CMAKE_PREFIX_PATH=$PREFIX
+        python test_fatrop_native.py
+
     - name: Anderson_acceleration
       working-directory: ${{ github.workspace }}/examples/acados_python/anderson_acceleration
       shell: bash
