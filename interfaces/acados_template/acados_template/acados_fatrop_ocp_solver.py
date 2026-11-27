@@ -52,7 +52,7 @@ class AcadosFatropOcpSolver:
     Solve an `AcadosOcp` with fatrop, evaluating acados-generated functions stage-wise.
 
     Supported:
-      - dynamics: DISCRETE, ERK (uniform time steps and stages)
+      - dynamics: DISCRETE, ERK with 4 stages (uniform time steps and number of steps)
       - cost: LINEAR_LS, NONLINEAR_LS, EXTERNAL
       - constraints: bounds on x and u, linear (C, D), nonlinear h; rows with lb == ub become
         equality constraints (e.g. the initial state), rows without finite bound are dropped
@@ -128,6 +128,9 @@ class AcadosFatropOcpSolver:
                     np.all(opts.sim_method_num_stages == opts.sim_method_num_stages[0])):
                 raise NotImplementedError('AcadosFatropOcpSolver: ERK requires uniform time steps, '
                                           'sim_method_num_steps and sim_method_num_stages.')
+            if opts.sim_method_num_stages[0] != 4:
+                # the dynamics are discretized with casadi.simpleRK, which only implements RK4
+                raise NotImplementedError('AcadosFatropOcpSolver: ERK requires sim_method_num_stages = 4.')
             if not is_empty(model.t) and ca.depends_on(model.f_expl_expr, model.t):
                 raise NotImplementedError('AcadosFatropOcpSolver: ERK dynamics depending on model.t are not supported.')
         if opts.N_horizon == 0:
