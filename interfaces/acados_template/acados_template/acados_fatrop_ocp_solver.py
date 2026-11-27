@@ -24,58 +24,27 @@ Not supported (yet): slacks / soft constraints, algebraic variables z, p_global,
 """
 
 import ctypes
+import copy
 import os
 import shutil
 import subprocess
 from typing import Optional
 
-import casadi as ca
 import numpy as np
 
 from .acados_ocp import AcadosOcp
-from .casadi_function_generation import GenerateContext
-from .utils import ACADOS_INFTY, is_empty
+from .acados_ocp_solver import AcadosOcpSolver
+from .utils import (ACADOS_INFTY, get_shared_lib, get_shared_lib_ext, get_shared_lib_prefix,
+                    render_template)
 
 _STAGE_INITIAL, _STAGE_PATH, _STAGE_TERMINAL = 0, 1, 2
 _COST_TYPES = {'LINEAR_LS': 1, 'NONLINEAR_LS': 2, 'EXTERNAL': 3}
 
-# slot order must match acados_fatrop::FunctionSlot
-_SLOTS = ['DYN_FUN', 'DYN_FUN_JAC', 'DYN_FUN_JAC_HESS',
-          'Y_FUN', 'Y_FUN_JAC', 'Y_HESS',
-          'EXT_FUN', 'EXT_FUN_JAC', 'EXT_FUN_JAC_HESS',
-          'H_FUN', 'H_FUN_JAC', 'H_FUN_JAC_HESS']
-
-_TEMPLATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fatrop_templates')
+_TEMPLATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'c_templates_tera', 'fatrop')
 
 # fatrop's IpSolverReturnFlag
 FATROP_STATUS = ['Success', 'MaxIterExceeded', 'StopAtAcceptablePoint', 'LocalInfeasibility',
                  'LineSearchFailed', 'ErrorInStepComputation', 'Unknown']
-
-
-def _function_names(model_name: str) -> dict:
-    """acados' generated function names per (stage type, slot)."""
-    m = model_name
-    names = {}
-    for s, suf in [(_STAGE_INITIAL, '_0'), (_STAGE_PATH, ''), (_STAGE_TERMINAL, '_e')]:
-        names[s] = {
-            'Y_FUN': f'{m}_cost_y{suf}_fun',
-            'Y_FUN_JAC': f'{m}_cost_y{suf}_fun_jac_ut_xt',
-            'Y_HESS': f'{m}_cost_y{suf}_hess',
-            'EXT_FUN': f'{m}_cost_ext_cost{suf}_fun',
-            'EXT_FUN_JAC': f'{m}_cost_ext_cost{suf}_fun_jac',
-            'EXT_FUN_JAC_HESS': f'{m}_cost_ext_cost{suf}_fun_jac_hess',
-            'H_FUN': f'{m}_constr_h{suf}_fun',
-            'H_FUN_JAC': f'{m}_constr_h{suf}_fun_jac_uxt_zt',
-            'H_FUN_JAC_HESS': f'{m}_constr_h{suf}_fun_jac_uxt_zt_hess',
-        }
-        if s != _STAGE_TERMINAL:
-            # the same dynamics functions serve the initial and the path stages
-            names[s].update({
-                'DYN_FUN': f'{m}_dyn_disc_phi_fun',
-                'DYN_FUN_JAC': f'{m}_dyn_disc_phi_fun_jac',
-                'DYN_FUN_JAC_HESS': f'{m}_dyn_disc_phi_fun_jac_hess',
-            })
-    return names
 
 
 def _to_inf(v: np.ndarray) -> np.ndarray:
@@ -109,17 +78,21 @@ class AcadosFatropOcpSolver:
         self.N = ocp.solver_options.N_horizon
         self.exact_hessian = ocp.solver_options.hessian_approx == 'EXACT'
         self.code_export_dir = os.path.abspath(ocp.code_gen_options.code_export_directory)
-        self.lib_name = f'acados_fatrop_{ocp.name}'
+        self.fatrop_dir = os.path.join(self.code_export_dir, 'fatrop')
 
         self._setup_stage_layout()
 
+        gen = self._codegen_ocp()
+        if not build and not AcadosOcpSolver.is_code_reuse_possible(gen, False, 0.):
+            print('AcadosFatropOcpSolver: code reuse not possible, generating and building.')
+            build = True
         if build:
-            self._generate_code()
+            self._generate_code(gen)
             self._build(fatrop_dir)
 
         self._load_library()
         self._setup_solver_data()
-        self._lib.acados_fatrop_build(self._handle)
+        self._fn('build')(self._handle)
 
         opts = {'max_iter': int(ocp.solver_options.nlp_solver_max_iter)}
         if fatrop_options:
@@ -198,124 +171,72 @@ class AcadosFatropOcpSolver:
                                      ny=f['W'].shape[0]))
 
     # ------------------------------------------------------------------ code generation
-    def _generate_code(self):
-        ocp = self.__ocp
-        model, opts = ocp.model, ocp.solver_options
-        context = GenerateContext(model.p_global, ocp.name, ocp.code_gen_options)
+    def _codegen_ocp(self) -> AcadosOcp:
+        """Copy of the OCP that acados generates the functions for: ERK is reformulated as discrete
+        dynamics, so the same generated functions serve both integrator types."""
+        gen = copy.deepcopy(self.__ocp)
+        opts = gen.solver_options
+        if opts.integrator_type == 'ERK':
+            gen.model.reformulate_with_discrete_dynamics(opts.time_steps[0], int(opts.sim_method_num_steps[0]),
+                                                         int(opts.sim_method_num_stages[0]))
+            opts.integrator_type = 'DISCRETE'
+        gen.code_gen_options.json_file = os.path.join(self.fatrop_dir, 'acados_ocp.json')
+        return gen
 
-        # acados' discrete-dynamics generator is reused for ERK by handing it the RK expression.
-        saved = (opts.integrator_type, model.disc_dyn_expr)
-        try:
-            if opts.integrator_type == 'ERK':
-                u_p = ca.vertcat(model.u, model.p)
-                ode = ca.Function('ode', [model.x, u_p], [model.f_expl_expr])
-                rk = ca.simpleRK(ode, int(opts.sim_method_num_steps[0]), int(opts.sim_method_num_stages[0]))
-                model.disc_dyn_expr = rk(model.x, u_p, float(opts.time_steps[0]))
-                opts.integrator_type = 'DISCRETE'
-            ocp._setup_code_generation_context(context)
-            context.finalize()
-        finally:
-            opts.integrator_type, model.disc_dyn_expr = saved
-
-        generated = {name for name, _ in context.list_funname_dir_pairs}
-        self._c_files = context.get_external_function_file_list(ocp_specific=False) + \
-            context.get_external_function_file_list(ocp_specific=True)
-
-        table = _function_names(model.name)
-        decls, defs, rows = [], [], []
-        for s in (_STAGE_INITIAL, _STAGE_PATH, _STAGE_TERMINAL):
-            entries = []
-            for slot in _SLOTS:
-                name = table[s].get(slot)
-                if name in generated:
-                    entries.append(f'&def_{name}')
-                    if f'def_{name}' not in ''.join(defs):
-                        decls.append(
-                            f'int {name}(const double** arg, double** res, int* iw, double* w, int mem);\n'
-                            f'int {name}_work(int*, int*, int*, int*);\n'
-                            f'const int* {name}_sparsity_in(int);\n'
-                            f'const int* {name}_sparsity_out(int);\n'
-                            f'int {name}_n_in(void);\n'
-                            f'int {name}_n_out(void);\n')
-                        defs.append(f'static const acados_fatrop::CasadiFunctionDef def_{name} = '
-                                    f'{{{name}, {name}_work, {name}_sparsity_in, {name}_sparsity_out, '
-                                    f'{name}_n_in, {name}_n_out}};\n')
-                else:
-                    entries.append('nullptr')
-            rows.append('        {' + ', '.join(entries) + '}')
-
-        glue = (
-            '// generated by acados: native fatrop backend glue\n'
-            '#include "acados_fatrop_solver.hpp"\n\n'
-            'extern "C" {\n' + ''.join(decls) + '}\n\n' + ''.join(defs) +
-            '\nconst acados_fatrop::FunctionTable &acados_fatrop::acados_fatrop_function_table()\n{\n'
-            '    static const FunctionTable table = {{\n' + ',\n'.join(rows) + '\n    }};\n'
-            '    return table;\n}\n')
-
-        with open(os.path.join(self.code_export_dir, f'{self.lib_name}.cpp'), 'w') as f:
-            f.write(glue)
-        for hdr in ('acados_fatrop_nlp.hpp', 'acados_fatrop_solver.hpp'):
-            shutil.copy(os.path.join(_TEMPLATE_DIR, hdr), self.code_export_dir)
-
-        # CMake project in a subdirectory so acados' own CMakeLists.txt stays untouched
-        d = self.code_export_dir
-        sources = [os.path.join(d, f) for f in [f'{self.lib_name}.cpp'] + self._c_files]
-        c_sources = [os.path.join(d, f) for f in self._c_files]
-        cmake = (
-            'cmake_minimum_required(VERSION 3.16)\n'
-            f'project({self.lib_name} C CXX)\n'
-            'set(CMAKE_CXX_STANDARD 17)\n'
-            'if(NOT CMAKE_BUILD_TYPE)\n  set(CMAKE_BUILD_TYPE Release)\nendif()\n'
-            'find_package(fatrop REQUIRED)\n'
-            f'set_source_files_properties({" ".join(c_sources)} PROPERTIES COMPILE_FLAGS "{ocp.code_gen_options.ext_fun_compile_flags}")\n'
-            f'add_library({self.lib_name} SHARED {" ".join(sources)})\n'
-            f'target_include_directories({self.lib_name} PRIVATE {d})\n'
-            f'target_link_libraries({self.lib_name} PRIVATE fatrop::fatrop)\n'
-            f'set_target_properties({self.lib_name} PROPERTIES LIBRARY_OUTPUT_DIRECTORY {d})\n')
-        os.makedirs(os.path.join(d, 'fatrop_cmake'), exist_ok=True)
-        with open(os.path.join(d, 'fatrop_cmake', 'CMakeLists.txt'), 'w') as f:
-            f.write(cmake)
+    def _generate_code(self, gen: AcadosOcp):
+        gen.generate_external_functions()
+        os.makedirs(self.fatrop_dir, exist_ok=True)
+        gen.dump_to_json()
+        json_path = gen.code_gen_options.json_file
+        render_template('fatrop/acados_fatrop_solver.in.cpp', f'acados_fatrop_solver_{gen.name}.cpp',
+                        self.fatrop_dir, json_path)
+        render_template('fatrop/CMakeLists.in.txt', 'CMakeLists.txt', self.fatrop_dir, json_path)
+        shutil.copy(os.path.join(_TEMPLATE_DIR, 'acados_fatrop_nlp.hpp'), self.fatrop_dir)
 
     def _build(self, fatrop_dir: Optional[str]):
-        src = os.path.join(self.code_export_dir, 'fatrop_cmake')
+        """CMake build; the number of parallel jobs follows CMAKE_BUILD_PARALLEL_LEVEL."""
+        build_dir = os.path.join(self.fatrop_dir, 'build')
         fatrop_dir = fatrop_dir or os.environ.get('FATROP_DIR')
-        cfg = ['cmake', '-S', src, '-B', os.path.join(src, 'build')]
+        cfg = ['cmake', '-S', self.fatrop_dir, '-B', build_dir, '-DCMAKE_BUILD_TYPE=Release']
         if fatrop_dir:
             cfg.append(f'-Dfatrop_DIR={fatrop_dir}')
-        for cmd in (cfg, ['cmake', '--build', os.path.join(src, 'build'), '-j4']):
+        for cmd in (cfg, ['cmake', '--build', build_dir, '--config', 'Release']):
             res = subprocess.run(cmd, capture_output=True, text=True)
             if res.returncode != 0:
                 raise RuntimeError(f'AcadosFatropOcpSolver: build failed:\n{res.stdout}\n{res.stderr}')
 
     # ------------------------------------------------------------------ C interface
     def _load_library(self):
-        path = os.path.join(self.code_export_dir, f'lib{self.lib_name}.so')
-        lib = ctypes.CDLL(path)
+        lib_name = f'{get_shared_lib_prefix()}acados_fatrop_{self.__ocp.name}{get_shared_lib_ext()}'
+        lib = get_shared_lib(os.path.join(self.fatrop_dir, lib_name))
+        prefix = f'{self.__ocp.name}_acados_fatrop_'
+        fn = lambda name: getattr(lib, prefix + name)
         vp, ip, dp, cp = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_double), ctypes.c_char_p
-        lib.acados_fatrop_create.argtypes = [ctypes.c_int, ctypes.c_int]
-        lib.acados_fatrop_create.restype = vp
-        lib.acados_fatrop_free.argtypes = [vp]
-        lib.acados_fatrop_setup_stage.argtypes = [vp] + [ctypes.c_int] * 8 + [ip, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int, ip]
-        lib.acados_fatrop_set.argtypes = [vp, ctypes.c_int, cp, dp, ctypes.c_int]
-        lib.acados_fatrop_build.argtypes = [vp]
-        lib.acados_fatrop_set_option_int.argtypes = [vp, cp, ctypes.c_int]
-        lib.acados_fatrop_set_option_double.argtypes = [vp, cp, ctypes.c_double]
-        lib.acados_fatrop_set_option_bool.argtypes = [vp, cp, ctypes.c_int]
-        lib.acados_fatrop_solve.argtypes = [vp]
-        lib.acados_fatrop_get.argtypes = [vp, ctypes.c_int, cp, dp]
-        lib.acados_fatrop_get_stat.argtypes = [vp, cp]
-        lib.acados_fatrop_get_stat.restype = ctypes.c_double
+        fn('create').argtypes = [ctypes.c_int, ctypes.c_int]
+        fn('create').restype = vp
+        fn('free').argtypes = [vp]
+        fn('setup_stage').argtypes = [vp] + [ctypes.c_int] * 8 + [ip, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int, ip]
+        fn('set').argtypes = [vp, ctypes.c_int, cp, dp, ctypes.c_int]
+        fn('build').argtypes = [vp]
+        fn('set_option_int').argtypes = [vp, cp, ctypes.c_int]
+        fn('set_option_double').argtypes = [vp, cp, ctypes.c_double]
+        fn('set_option_bool').argtypes = [vp, cp, ctypes.c_int]
+        fn('solve').argtypes = [vp]
+        fn('get').argtypes = [vp, ctypes.c_int, cp, dp]
+        fn('get_stat').argtypes = [vp, cp]
+        fn('get_stat').restype = ctypes.c_double
         self._lib = lib
-        self._handle = lib.acados_fatrop_create(self.N, int(self.exact_hessian))
+        self._fn = fn
+        self._handle = fn('create')(self.N, int(self.exact_hessian))
 
     def __del__(self):
         if getattr(self, '_handle', None):
-            self._lib.acados_fatrop_free(self._handle)
+            self._fn('free')(self._handle)
             self._handle = None
 
     def _c_set(self, k: int, field: str, value):
         v = np.ascontiguousarray(np.asarray(value, dtype=np.float64).ravel(order='F'))
-        if self._lib.acados_fatrop_set(self._handle, k, field.encode(), v.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), v.size):
+        if self._fn('set')(self._handle, k, field.encode(), v.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), v.size):
             raise ValueError(f'AcadosFatropOcpSolver: setting {field} at stage {k} failed.')
 
     def _setup_solver_data(self):
@@ -329,7 +250,7 @@ class AcadosFatropOcpSolver:
             idxbu = np.ascontiguousarray(f['idxbu'], dtype=np.int32)
             idxbx = np.ascontiguousarray(f['idxbx'], dtype=np.int32)
             is_eq = np.ascontiguousarray(st['is_eq'], dtype=np.int32)
-            self._lib.acados_fatrop_setup_stage(
+            self._fn('setup_stage')(
                 self._handle, k, self._stage_type(k), dims.nx, f['nu'], dims.np,
                 _COST_TYPES[f['cost_type']], st['ny'],
                 st['nbu'], idxbu.ctypes.data_as(ip), st['nbx'], idxbx.ctypes.data_as(ip),
@@ -360,11 +281,11 @@ class AcadosFatropOcpSolver:
     # ------------------------------------------------------------------ public API
     def options_set(self, name: str, value):
         if isinstance(value, bool):
-            ret = self._lib.acados_fatrop_set_option_bool(self._handle, name.encode(), int(value))
+            ret = self._fn('set_option_bool')(self._handle, name.encode(), int(value))
         elif isinstance(value, (int, np.integer)):
-            ret = self._lib.acados_fatrop_set_option_int(self._handle, name.encode(), int(value))
+            ret = self._fn('set_option_int')(self._handle, name.encode(), int(value))
         else:
-            ret = self._lib.acados_fatrop_set_option_double(self._handle, name.encode(), float(value))
+            ret = self._fn('set_option_double')(self._handle, name.encode(), float(value))
         if ret:
             raise ValueError(f'AcadosFatropOcpSolver: could not set fatrop option {name}.')
 
@@ -404,7 +325,7 @@ class AcadosFatropOcpSolver:
     def solve(self) -> int:
         """Solve the OCP; returns fatrop's return flag (0 = success, 2 = acceptable)."""
         self._check_equalities()
-        self._status = int(self._lib.acados_fatrop_solve(self._handle))
+        self._status = int(self._fn('solve')(self._handle))
         return self._status
 
     def solve_for_x0(self, x0_bar: np.ndarray) -> np.ndarray:
@@ -427,12 +348,12 @@ class AcadosFatropOcpSolver:
         else:
             raise ValueError(f'AcadosFatropOcpSolver.get: unsupported field {field}.')
         out = np.zeros(n)
-        if n > 0 and self._lib.acados_fatrop_get(self._handle, stage, field.encode(),
+        if n > 0 and self._fn('get')(self._handle, stage, field.encode(),
                                                  out.ctypes.data_as(ctypes.POINTER(ctypes.c_double))):
             raise ValueError(f'AcadosFatropOcpSolver.get: {field} not available at stage {stage}.')
         return out
 
     def get_stats(self, field: str):
         """Fields: nlp_iter (alias sqp_iter), time_tot, status."""
-        v = self._lib.acados_fatrop_get_stat(self._handle, field.encode())
+        v = self._fn('get_stat')(self._handle, field.encode())
         return int(v) if field in ('nlp_iter', 'sqp_iter', 'status') else v
