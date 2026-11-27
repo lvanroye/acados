@@ -59,10 +59,12 @@ class AcadosFatropOcpSolver:
       - hessian_approx: EXACT, GAUSS_NEWTON
 
     Not supported: slacks, algebraic variables z, p_global, BGP / CONVEX_OVER_NONLINEAR,
-    IRK / GNSF, cost_discretization INTEGRATOR, nlp_solver_type and the QP / globalization options
-    of the acados C solver.
+    IRK / GNSF, cost_discretization INTEGRATOR, ext_cost_num_hess.
+    Ignored (fatrop uses its own algorithm): nlp_solver_type, the QP, globalization and
+    regularization options of the acados C solver.
 
-    Options: nlp_solver_max_iter -> max_iter, nlp_solver_tol_stat -> tolerance (fatrop's overall
+    Options: nlp_solver_max_iter -> max_iter - 1 (fatrop stops after max_iter + 1 iterations, so at
+    most nlp_solver_max_iter iterations are done), nlp_solver_tol_stat -> tolerance (fatrop's overall
     scaled NLP error), min(nlp_solver_tol_eq, nlp_solver_tol_ineq) -> constr_viol_tol,
     nlp_solver_tol_comp -> compl_inf_tol, print_level > 0 -> fatrop's iteration output.
 
@@ -141,6 +143,8 @@ class AcadosFatropOcpSolver:
             raise NotImplementedError('AcadosFatropOcpSolver: only cost_discretization EULER is supported.')
         if opts.hessian_approx == 'EXACT' and not (opts.exact_hess_dyn and opts.exact_hess_cost and opts.exact_hess_constr):
             raise NotImplementedError('AcadosFatropOcpSolver: exact_hess_dyn/cost/constr = 0 are not supported.')
+        if opts.ext_cost_num_hess:
+            raise NotImplementedError('AcadosFatropOcpSolver: ext_cost_num_hess is not supported.')
         if opts.hessian_approx not in ('EXACT', 'GAUSS_NEWTON'):
             raise NotImplementedError(f'AcadosFatropOcpSolver: hessian_approx {opts.hessian_approx} not supported.')
         if dims.nz > 0:
@@ -281,6 +285,8 @@ class AcadosFatropOcpSolver:
             raise TypeError(f'AcadosFatropOcpSolver: option {field} must be a number, bool or string, got {value!r}.')
         if field == 'print_level' and not is_str:
             value = 5 if value > 0 else 0
+        if field == 'nlp_solver_max_iter' and not is_str:
+            value = value - 1
         name = _OPTIONS.get(field, field)
         ret = self._fn('option_set')(self._handle, name.encode(), 0. if is_str else float(value),
                                      value.encode() if is_str else None)
