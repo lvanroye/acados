@@ -328,9 +328,15 @@ class AcadosFatropOcpSolver:
         return self._status
 
     def get(self, stage: int, field: str) -> np.ndarray:
-        """Get 'x', 'u' or 'pi' (stage < N) of the last iterate."""
+        """
+        Get 'x', 'u', 'pi' (stage < N) or 'lam' of the last iterate.
+
+        pi and lam follow the acados conventions; lam is ordered [lbu, lbx, lg, lh, ubu, ubx, ug, uh].
+        """
         self._check_stage(stage)
-        sizes = dict(x=self.__ocp.dims.nx, u=self._stage_fields(stage)['nu'])
+        f = self._stage_fields(stage)
+        ni = len(f['idxbu']) + len(f['idxbx']) + f['ng'] + f['nh']
+        sizes = dict(x=self.__ocp.dims.nx, u=f['nu'], lam=ni)
         if stage < self.N:
             sizes['pi'] = self.__ocp.dims.nx
         if field not in sizes:
@@ -338,7 +344,26 @@ class AcadosFatropOcpSolver:
         out = np.zeros(sizes[field])
         if self._fn('get')(self._handle, stage, field.encode(), out.ctypes.data_as(ctypes.POINTER(ctypes.c_double))):
             raise RuntimeError(f'AcadosFatropOcpSolver.get: getting {field} at stage {stage} failed.')
+        if field == 'lam':
+            # one signed multiplier per row, positive if the upper bound is active
+            out = np.concatenate([np.maximum(-out, 0.), np.maximum(out, 0.)])
         return out
+
+    def get_cost(self) -> float:
+        """Cost of the last iterate (including cost_scaling)."""
+        return self._get_stat('cost')
+
+    def print_statistics(self):
+        """Print a summary of the last solve."""
+        print(f"fatrop: status {self._status} (fatrop flag {self.get_stats('fatrop_status')}), "
+              f"{self.get_stats('nlp_iter')} iterations, {1e3 * self.get_stats('time_tot'):.3f} ms, "
+              f"cost {self.get_cost():.6e}")
+
+    def _get_stat(self, field: str) -> float:
+        out = ctypes.c_double()
+        if self._fn('get_stat')(self._handle, field.encode(), ctypes.byref(out)):
+            raise RuntimeError(f'AcadosFatropOcpSolver: getting {field} failed.')
+        return out.value
 
     def get_stats(self, field: str):
         """Fields: nlp_iter, time_tot [s], status (acados), fatrop_status (fatrop's return flag)."""
@@ -346,6 +371,5 @@ class AcadosFatropOcpSolver:
             raise NotImplementedError(f'AcadosFatropOcpSolver.get_stats: field {field} not supported, use one of {_STATS}.')
         if field == 'status':
             return self._status
-        out = ctypes.c_double()
-        self._fn('get_stat')(self._handle, ('status' if field == 'fatrop_status' else field).encode(), ctypes.byref(out))
-        return out.value if field == 'time_tot' else int(out.value)
+        value = self._get_stat('status' if field == 'fatrop_status' else field)
+        return value if field == 'time_tot' else int(value)
